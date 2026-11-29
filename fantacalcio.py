@@ -12,6 +12,7 @@ import io
 import random
 import hashlib
 import html
+import base64
 
 # ============================================================
 # CONFIGURAZIONE
@@ -36,6 +37,119 @@ CONTRATTO_ANNI = 3
 CREDITI_INIZIALI = 50
 ROSA_REQ = {"P": 3, "D": 9, "C": 9, "A": 7}
 MAX_UNDO = 10
+
+# ============================================================
+# SFONDO PERSONALIZZATO (foto caricata dall'utente)
+# ============================================================
+BG_SETTINGS_DEFAULT = {"bg_enabled": True, "bg_darkness": 55, "bg_mime": "image/jpeg"}
+
+def _slug_utente() -> str:
+    """Nome file sicuro, uno per ogni account."""
+    utente = str(st.session_state.get("current_user") or "default")
+    pulito = "".join(c for c in utente if c.isalnum() or c in "-_")
+    return pulito or "default"
+
+def get_bg_paths():
+    """Percorsi del file sfondo e delle impostazioni per l'utente corrente."""
+    slug = _slug_utente()
+    return f"fantamanager_bg_{slug}.img", f"fantamanager_bg_{slug}.json"
+
+def carica_impostazioni_sfondo():
+    impostazioni = dict(BG_SETTINGS_DEFAULT)
+    _, path_json = get_bg_paths()
+    if os.path.exists(path_json):
+        try:
+            with open(path_json, "r", encoding="utf-8") as f:
+                dati = json.load(f)
+            if isinstance(dati, dict):
+                for chiave in impostazioni:
+                    if chiave in dati:
+                        impostazioni[chiave] = dati[chiave]
+        except Exception:
+            pass
+    return impostazioni
+
+def salva_impostazioni_sfondo(impostazioni):
+    _, path_json = get_bg_paths()
+    try:
+        with open(path_json, "w", encoding="utf-8") as f:
+            json.dump(impostazioni, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def rileva_tipo_immagine(dati: bytes) -> str:
+    if dati[:8].startswith(b"\x89PNG"):
+        return "image/png"
+    if dati[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if dati[:4] == b"RIFF" and dati[8:12] == b"WEBP":
+        return "image/webp"
+    if dati[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return "image/jpeg"
+
+def ottimizza_foto_sfondo(dati: bytes):
+    """Ridimensiona e comprime la foto (max 1600px) per non appesantire l'app."""
+    try:
+        from PIL import Image, ImageOps
+        img = Image.open(io.BytesIO(dati))
+        img.load()
+        try:
+            img = ImageOps.exif_transpose(img)
+        except Exception:
+            pass
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        larghezza, altezza = img.size
+        scala = min(1.0, 1600 / max(larghezza, altezza))
+        if scala < 1.0:
+            img = img.resize((max(1, int(larghezza * scala)), max(1, int(altezza * scala))), Image.LANCZOS)
+        buffer = io.BytesIO()
+        img.save(buffer, format="JPEG", quality=82, optimize=True, progressive=True)
+        return buffer.getvalue(), "image/jpeg"
+    except Exception:
+        return dati, rileva_tipo_immagine(dati)
+
+def render_sfondo_personalizzato():
+    """Applica come sfondo la foto scelta dall'utente, se presente."""
+    path_img, _ = get_bg_paths()
+    impostazioni = carica_impostazioni_sfondo()
+    if not impostazioni.get("bg_enabled", True) or not os.path.exists(path_img):
+        return
+    try:
+        with open(path_img, "rb") as f:
+            dati = f.read()
+        if not dati:
+            return
+        mime = impostazioni.get("bg_mime") or rileva_tipo_immagine(dati)
+        b64 = base64.b64encode(dati).decode("ascii")
+        scurisci = max(0, min(90, int(impostazioni.get("bg_darkness", 55)))) / 100
+        alto = f"rgba(8, 11, 20, {scurisci:.2f})"
+        basso = f"rgba(16, 16, 40, {min(1.0, scurisci + 0.12):.2f})"
+        st.markdown(f"""
+<style>
+    .stApp, [data-testid="stAppViewContainer"] {{
+        background: linear-gradient(180deg, {alto} 0%, {basso} 100%),
+                    url("data:{mime};base64,{b64}") center center / cover no-repeat fixed !important;
+    }}
+    header[data-testid="stHeader"] {{
+        background: transparent !important;
+    }}
+    [data-testid="stMain"], section.main, .main, .block-container {{
+        background: transparent !important;
+    }}
+    section[data-testid="stSidebar"] {{
+        background: rgba(11, 11, 30, {min(1.0, scurisci + 0.40):.2f}) !important;
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+    }}
+    @media (max-width: 768px) {{
+        .stApp, [data-testid="stAppViewContainer"] {{ background-attachment: scroll !important; }}
+    }}
+</style>
+""", unsafe_allow_html=True)
+    except Exception:
+        return
 
 # ============================================================
 # CSS CUSTOM
@@ -2083,6 +2197,9 @@ if "initialized" not in st.session_state:
 
     st.session_state.initialized = True
 
+# Applica lo sfondo personalizzato dell'utente (se ha caricato una foto)
+render_sfondo_personalizzato()
+
 # ============================================================
 # WIZARD
 # ============================================================
@@ -2172,6 +2289,67 @@ with st.sidebar:
             div[data-testid="stAlert"] { padding: 0.4rem 0.7rem !important; }
         </style>
         """, unsafe_allow_html=True)
+    with st.expander("🎨 Sfondo personalizzato", expanded=False):
+        _imp_sfondo = carica_impostazioni_sfondo()
+        _path_img, _ = get_bg_paths()
+        _ha_sfondo = os.path.exists(_path_img)
+        st.caption("Scegli una tua foto: diventa lo sfondo dell'app e resta salvata anche dopo aver chiuso.")
+        _foto = st.file_uploader("Carica una foto", type=["jpg", "jpeg", "png", "webp"], key="bg_file_uploader")
+        if _foto is None:
+            # uploader svuotato: la prossima foto (anche uguale) va rielaborata
+            st.session_state["_ultima_foto_sfondo"] = ""
+        if _foto is not None:
+            _dati_foto = _foto.getvalue()
+            _chiave_foto = f"{_foto.name}_{len(_dati_foto)}"
+            if st.session_state.get("_ultima_foto_sfondo") != _chiave_foto:
+                if len(_dati_foto) > 30 * 1024 * 1024:
+                    st.error("La foto è troppo grande (max 30 MB). Provane una più leggera.")
+                else:
+                    try:
+                        _dati_ok, _mime = ottimizza_foto_sfondo(_dati_foto)
+                        with open(_path_img, "wb") as _f_out:
+                            _f_out.write(_dati_ok)
+                        _imp_sfondo["bg_mime"] = _mime
+                        _imp_sfondo["bg_enabled"] = True
+                        salva_impostazioni_sfondo(_imp_sfondo)
+                        st.session_state["_ultima_foto_sfondo"] = _chiave_foto
+                        st.success("✅ Sfondo caricato!")
+                        st.rerun()
+                    except Exception as _errore:
+                        st.error(f"Non riesco a salvare la foto: {_errore}")
+        if _ha_sfondo:
+            _attivo = st.toggle("Mostra sfondo", value=bool(_imp_sfondo.get("bg_enabled", True)), key="bg_toggle_attivo")
+            if _attivo != bool(_imp_sfondo.get("bg_enabled", True)):
+                _imp_sfondo["bg_enabled"] = _attivo
+                salva_impostazioni_sfondo(_imp_sfondo)
+                st.rerun()
+            _scurisci = st.slider(
+                "Scurisci lo sfondo",
+                min_value=0, max_value=90,
+                value=int(_imp_sfondo.get("bg_darkness", 55)), step=5,
+                key="bg_slider_scurisci",
+                help="Più è alto, più la foto è scura e più il testo resta leggibile.",
+            )
+            if _scurisci != int(_imp_sfondo.get("bg_darkness", 55)):
+                _imp_sfondo["bg_darkness"] = _scurisci
+                salva_impostazioni_sfondo(_imp_sfondo)
+                st.rerun()
+            if st.button("🗑️ Rimuovi sfondo", use_container_width=True, key="bg_rimuovi"):
+                try:
+                    os.remove(_path_img)
+                except Exception:
+                    pass
+                _imp_sfondo["bg_enabled"] = False
+                salva_impostazioni_sfondo(_imp_sfondo)
+                # Evita che la foto ancora presente nel caricatore venga ripristinata subito
+                if _foto is not None:
+                    st.session_state["_ultima_foto_sfondo"] = f"{_foto.name}_{len(_foto.getvalue())}"
+                else:
+                    st.session_state["_ultima_foto_sfondo"] = ""
+                st.rerun()
+        else:
+            st.caption("Nessuna foto caricata: resta lo sfondo scuro predefinito.")
+
     st.markdown(f"👤 **Account:** `{st.session_state.get('current_user', 'N/D')}`")
     if st.button("🚪 Logout", use_container_width=True):
         for k in list(st.session_state.keys()):
