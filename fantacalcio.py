@@ -1661,6 +1661,31 @@ def _stat_text(v):
     return "" if s.lower() in ("nan", "none", "nat") else s
 
 
+def _giornata_da_nome(testo):
+    """Prova a ricavare la giornata da un nome file o da un foglio Excel."""
+    s = str(testo or "")
+    if re.fullmatch(r"(foglio|sheet)\s*\d+", s.strip(), re.IGNORECASE):
+        return None
+    for pattern in (
+        r"giornata\s*[n\.\s]*(\d{1,2})",
+        r"\bg\s*(\d{1,2})\b",
+        r"(\d{1,2})\s*[\u00aa\u00b0a]\s*(?:giornata)?",
+    ):
+        match = re.search(pattern, s, re.IGNORECASE)
+        if match:
+            n = int(match.group(1))
+            if 1 <= n <= 38:
+                return n
+    # Evita di scambiare l'anno della stagione (es. 2026-27) per una giornata
+    if re.search(r"20\d{2}\s*[-_/]\s*\d{2}", s) and not re.search(r"giornata|turno|\bg\s*\d", s, re.IGNORECASE):
+        return None
+    for match in re.finditer(r"(?<!\d)(\d{1,2})(?!\d)", s):
+        n = int(match.group(1))
+        if 1 <= n <= 38:
+            return n
+    return None
+
+
 def _fantavoto_calcolato(voto, gol=0, assist=0, gol_subiti=0, rigori_parati=0,
                          rigori_sbagliati=0, autogol=0, ammonizioni=0, espulsioni=0,
                          ruolo="C"):
@@ -1934,6 +1959,64 @@ def _mappa_colonne_2627(colonne):
             mappa[chiave] = trovata
             usate.add(trovata)
     return mappa
+
+
+def _leggi_fogli_stats(uploaded):
+    """Legge tutti i fogli di un Excel (o l'unico CSV) caricato."""
+    nome_file = str(getattr(uploaded, "name", "")).lower()
+    if nome_file.endswith(".csv"):
+        df = _leggi_file_stats(uploaded)
+        return [("CSV", df)] if df is not None else []
+    contenuto = io.BytesIO(uploaded.getvalue())
+    libro = pd.ExcelFile(contenuto)
+    fogli = []
+    for nome_foglio in libro.sheet_names:
+        try:
+            df_foglio = pd.read_excel(libro, sheet_name=nome_foglio)
+        except Exception:
+            continue
+        fogli.append((str(nome_foglio), df_foglio))
+    return fogli
+
+
+def _righe_da_dataframe(df_grezzo, mappa, giornata_default=1):
+    """Trasforma un DataFrame con le colonne mappate in righe statistica pulite."""
+    righe = []
+    if df_grezzo is None or df_grezzo.empty or "Nome" not in mappa:
+        return righe
+    for _, riga_file in df_grezzo.iterrows():
+        valore_nome = riga_file.get(mappa["Nome"])
+        if pd.isna(valore_nome) or not str(valore_nome).strip():
+            continue
+        riga_grezza = {"Nome": valore_nome}
+        riga_grezza["Giornata"] = (
+            riga_file.get(mappa["Giornata"]) if mappa.get("Giornata") else giornata_default
+        )
+        for target in ["Ruolo", "Squadra", "Voto", "Fantavoto", "Gol", "Assist",
+                       "Gol_Subiti", "Rigori_Parati", "Rigori_Sbagliati", "Autogol",
+                       "Ammonizioni", "Espulsioni", "Note"]:
+            colonna = mappa.get(target)
+            if colonna is not None:
+                riga_grezza[target] = riga_file.get(colonna)
+        pulita = _riga_stat_pulita(riga_grezza)
+        if pulita is not None:
+            righe.append(pulita)
+    return righe
+
+
+def _merge_righe_stats(esistenti, nuove, modo):
+    """Unisce le righe importate con quelle già presenti."""
+    esistenti = esistenti or []
+    if modo == "tutto":
+        return nuove
+    if modo == "giornate":
+        giornate_nuove = {r["Giornata"] for r in nuove}
+        return [r for r in esistenti if _stat_int(r.get("Giornata")) not in giornate_nuove] + nuove
+    chiavi = {(r["Giornata"], str(r.get("Nome", "")).strip().lower()) for r in nuove}
+    return [
+        r for r in esistenti
+        if (_stat_int(r.get("Giornata")), str(r.get("Nome", "")).strip().lower()) not in chiavi
+    ] + nuove
 
 
 def calcola_value_score(g_info, stats_2627=None):
@@ -5189,9 +5272,14 @@ if menu == "📊 Statistiche 2026/27":
     k3.metric("Giocatori monitorati", int(len(agg_stagione)) if not agg_stagione.empty else 0)
     k4.metric("Media voto stagione", f"{media_generale:.2f}" if pd.notna(media_generale) else "—")
 
+    _messaggio_stat = st.session_state.pop("_stat_flash", None)
+    if _messaggio_stat:
+        st.success(_messaggio_stat)
+
     tabs_stat = st.tabs([
         "➕ Inserisci voto",
-        "⬆️ Importa file",
+        "📅 Excel per giornata",
+        "⬆️ File unico stagione",
         "📊 Classifica stagione",
         "📈 Andamento giocatore",
         "🗑️ Gestione & Export",
@@ -5300,7 +5388,7 @@ if menu == "📊 Statistiche 2026/27":
                     ]
                     righe_attuali.append(nuova_riga)
                     _salva_giornate_2627(righe_attuali)
-                    st.success(f"Voto salvato per {nuova_riga['Nome']} — Giornata {nuova_riga['Giornata']}.")
+                    st.session_state["_stat_flash"] = f"Voto salvato per {nuova_riga['Nome']} — Giornata {nuova_riga['Giornata']}."
                     st.rerun()
 
         if not df_giornate.empty:
@@ -5313,10 +5401,151 @@ if menu == "📊 Statistiche 2026/27":
             )
 
     # --------------------------------------------------------
-    # TAB 2 — IMPORTA FILE
+    # TAB 2 — IMPORTA EXCEL GIORNATA PER GIORNATA
     # --------------------------------------------------------
     with tabs_stat[1]:
-        st.subheader("Importa le statistiche della stagione")
+        st.subheader("Importa i file Excel giornata per giornata")
+        st.caption(
+            "Carica uno o più file, uno per giornata (es. 'Giornata 1.xlsx', 'Giornata 2.xlsx'). "
+            "La giornata viene riconosciuta dal nome del file o dal nome del foglio e puoi sempre correggerla. "
+            "Va bene anche un Excel con più fogli, uno per giornata."
+        )
+
+        modello_giornata = pd.DataFrame([{
+            "Nome": "Esempio Rossi", "Ruolo": "C", "Squadra": "Inter",
+            "Voto": 6.5, "Fantavoto": 6.5, "Gol": 0, "Assist": 0, "Gol_Subiti": 0,
+            "Rigori_Parati": 0, "Rigori_Sbagliati": 0, "Autogol": 0,
+            "Ammonizioni": 0, "Espulsioni": 0, "Note": "",
+        }])
+        buffer_modello = io.BytesIO()
+        with pd.ExcelWriter(buffer_modello, engine="openpyxl") as writer_modello:
+            modello_giornata.to_excel(writer_modello, index=False, sheet_name="Giornata 1")
+        st.download_button(
+            "⬇️ Scarica modello Excel per una giornata",
+            buffer_modello.getvalue(),
+            "modello_giornata_2026_27.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="stat_dl_modello_giornata",
+        )
+
+        cartella = st.file_uploader(
+            "File Excel/CSV delle giornate (puoi selezionarli tutti insieme)",
+            type=["xlsx", "xls", "csv"],
+            accept_multiple_files=True,
+            key="stat_files_giornate",
+        )
+
+        if not cartella:
+            st.info("Carica i file: compariranno qui con la giornata proposta, l'anteprima e il pulsante per importarli tutti.")
+        else:
+            prossima = (int(df_giornate["Giornata"].max()) + 1) if not df_giornate.empty else 1
+            prossima = min(max(prossima, 1), 38)
+            lavori = []
+            for i_file, file_g in enumerate(cartella):
+                try:
+                    fogli = _leggi_fogli_stats(file_g)
+                except Exception:
+                    fogli = []
+                if not fogli:
+                    st.error(f"{file_g.name}: non riesco a leggere il file. Controlla che sia un Excel o CSV valido.")
+                    continue
+                fogli_validi = [(n, d) for n, d in fogli if d is not None and not d.empty]
+                if not fogli_validi:
+                    st.warning(f"{file_g.name}: il file è vuoto.")
+                    continue
+
+                with st.expander(f"📄 {file_g.name}", expanded=True):
+                    st.caption(f"{len(fogli_validi)} foglio/i con dati.")
+                    if len(fogli_validi) == 1:
+                        nome_foglio, df_foglio = fogli_validi[0]
+                        giornata_auto = (
+                            _giornata_da_nome(file_g.name)
+                            or _giornata_da_nome(nome_foglio)
+                            or min(prossima + i_file, 38)
+                        )
+                        mappa_file = _mappa_colonne_2627(list(df_foglio.columns))
+                        if "Nome" not in mappa_file:
+                            st.error("Non trovo la colonna con il nome del giocatore. Rinomina la colonna in 'Nome' oppure usa la scheda 'File unico stagione' per abbinarla a mano.")
+                            continue
+                        if "Giornata" in mappa_file:
+                            giornata_file = int(giornata_auto)
+                            st.caption("Il file contiene già la colonna Giornata: uso quella indicata riga per riga.")
+                        else:
+                            giornata_file = st.number_input(
+                                "Giornata di questo file", min_value=1, max_value=38,
+                                value=int(giornata_auto), step=1, key=f"stat_g_file_{i_file}",
+                            )
+                        righe_file = _righe_da_dataframe(df_foglio, mappa_file, giornata_file)
+                        if not righe_file:
+                            st.warning("Nessuna riga valida trovata in questo file.")
+                            continue
+                        st.caption(f"✅ {len(righe_file)} righe pronte per la Giornata {int(giornata_file)}.")
+                        lavori.append({"file": file_g.name, "giornata": int(giornata_file), "righe": righe_file})
+                    else:
+                        nomi_fogli = [n for n, d in fogli_validi]
+                        mappa_fogli = dict(fogli_validi)
+                        fogli_giornata = [n for n in nomi_fogli if _giornata_da_nome(n)]
+                        fogli_scelti = st.multiselect(
+                            "Fogli da importare (uno per giornata)",
+                            nomi_fogli, default=(fogli_giornata or nomi_fogli), key=f"stat_sheets_{i_file}",
+                        )
+                        for j_foglio, nome_foglio in enumerate([n for n in nomi_fogli if n in fogli_scelti]):
+                            df_foglio = mappa_fogli[nome_foglio]
+                            giornata_auto = (
+                                _giornata_da_nome(nome_foglio)
+                                or _giornata_da_nome(file_g.name)
+                                or min(prossima + j_foglio, 38)
+                            )
+                            mappa_foglio = _mappa_colonne_2627(list(df_foglio.columns))
+                            if "Nome" not in mappa_foglio:
+                                st.warning(f"Foglio '{nome_foglio}': manca la colonna del nome, salto questo foglio.")
+                                continue
+                            if "Giornata" in mappa_foglio:
+                                giornata_foglio = int(giornata_auto)
+                                st.caption(f"Foglio '{nome_foglio}': uso la colonna Giornata presente nel foglio.")
+                            else:
+                                giornata_foglio = st.number_input(
+                                    f"Giornata per il foglio '{nome_foglio}'", min_value=1, max_value=38,
+                                    value=int(giornata_auto), step=1, key=f"stat_g_sheet_{i_file}_{j_foglio}",
+                                )
+                            righe_foglio = _righe_da_dataframe(df_foglio, mappa_foglio, giornata_foglio)
+                            if righe_foglio:
+                                st.caption(f"Foglio '{nome_foglio}': {len(righe_foglio)} righe → Giornata {int(giornata_foglio)}.")
+                                lavori.append({"file": f"{file_g.name} · {nome_foglio}", "giornata": int(giornata_foglio), "righe": righe_foglio})
+                            else:
+                                st.warning(f"Foglio '{nome_foglio}': nessuna riga valida.")
+
+            if lavori:
+                totale_righe = sum(len(l["righe"]) for l in lavori)
+                giornate_lavori = sorted({r["Giornata"] for l in lavori for r in l["righe"]})
+                st.markdown("---")
+                st.success(f"Pronti {len(lavori)} import · {totale_righe} righe · giornate: {', '.join(str(g) for g in giornate_lavori)}")
+                if len(giornate_lavori) < len(lavori):
+                    st.warning("Più file puntano alla stessa giornata: per lo stesso giocatore resta l'ultimo importato.")
+                modo_giornate = st.radio(
+                    "Come vuoi importare questi file?",
+                    ["Aggiungi o aggiorna", "Sostituisci le giornate dei file", "Sostituisci tutta la stagione"],
+                    horizontal=True, key="stat_modo_giornate",
+                )
+                if st.button("📥 Importa tutte le giornate", type="primary", use_container_width=True, key="stat_btn_import_giornate"):
+                    righe_nuove = []
+                    for lavoro in lavori:
+                        righe_nuove.extend(lavoro["righe"])
+                    dedup = {}
+                    for riga in righe_nuove:
+                        dedup[(riga["Giornata"], riga["Nome"].lower())] = riga
+                    righe_nuove = list(dedup.values())
+                    modo = "tutto" if modo_giornate == "Sostituisci tutta la stagione" else ("giornate" if modo_giornate == "Sostituisci le giornate dei file" else "aggiorna")
+                    esistenti = st.session_state.get("stats_giornate_2627", [])
+                    _salva_giornate_2627(_merge_righe_stats(esistenti, righe_nuove, modo))
+                    st.session_state["_stat_flash"] = f"Importate {len(righe_nuove)} righe in {len(giornate_lavori)} giornate."
+                    st.rerun()
+
+    # --------------------------------------------------------
+    # TAB 3 — FILE UNICO STAGIONE
+    # --------------------------------------------------------
+    with tabs_stat[2]:
+        st.subheader("Importa un file unico con tutta la stagione")
         st.caption("Va bene un CSV o un Excel con una riga per giocatore e giornata. Le colonne vengono riconosciute in automatico e puoi correggerle qui sotto.")
 
         modello = pd.DataFrame([{
@@ -5424,13 +5653,13 @@ if menu == "📊 Statistiche 2026/27":
                                     if (_stat_int(r.get("Giornata")), str(r.get("Nome", "")).strip().lower()) not in chiavi
                                 ] + righe_import
                             _salva_giornate_2627(nuove_righe)
-                            st.success(f"Importate {len(righe_import)} righe per la stagione 2026/27.")
+                            st.session_state["_stat_flash"] = f"Importate {len(righe_import)} righe per la stagione 2026/27."
                             st.rerun()
 
     # --------------------------------------------------------
     # TAB 3 — CLASSIFICA STAGIONE
     # --------------------------------------------------------
-    with tabs_stat[2]:
+    with tabs_stat[3]:
         if agg_stagione.empty:
             st.info("Non ci sono ancora voti per la stagione 2026/27. Inseriscili o importali dalla scheda corrispondente.")
         else:
@@ -5522,7 +5751,7 @@ if menu == "📊 Statistiche 2026/27":
     # --------------------------------------------------------
     # TAB 4 — ANDAMENTO GIOCATORE
     # --------------------------------------------------------
-    with tabs_stat[3]:
+    with tabs_stat[4]:
         if df_giornate.empty:
             st.info("Non ci sono ancora dati: inserisci o importa i voti per vedere l'andamento dei giocatori.")
         else:
@@ -5604,7 +5833,7 @@ if menu == "📊 Statistiche 2026/27":
     # --------------------------------------------------------
     # TAB 5 — GESTIONE & EXPORT
     # --------------------------------------------------------
-    with tabs_stat[4]:
+    with tabs_stat[5]:
         st.subheader("Gestione dati stagione")
         if df_giornate.empty:
             st.info("Nessun dato presente per la stagione 2026/27.")
@@ -5639,7 +5868,7 @@ if menu == "📊 Statistiche 2026/27":
                     if pulita is not None:
                         righe_modificate.append(pulita)
                 _salva_giornate_2627(righe_modificate)
-                st.success(f"Salvate {len(righe_modificate)} righe.")
+                st.session_state["_stat_flash"] = f"Salvate {len(righe_modificate)} righe."
                 st.rerun()
 
             st.markdown("---")
@@ -5661,7 +5890,7 @@ if menu == "📊 Statistiche 2026/27":
                     if _stat_int(r.get("Giornata")) != int(giornata_da_cancellare)
                 ]
                 _salva_giornate_2627(righe_restanti)
-                st.success(f"Giornata {giornata_da_cancellare} cancellata.")
+                st.session_state["_stat_flash"] = f"Giornata {giornata_da_cancellare} cancellata."
                 st.rerun()
 
             st.markdown("---")
@@ -5683,7 +5912,7 @@ if menu == "📊 Statistiche 2026/27":
                 rimaste = [d for d in sps.values() if isinstance(d, pd.DataFrame) and not d.empty]
                 st.session_state.stats_storiche = pd.concat(rimaste, ignore_index=True, sort=False) if rimaste else pd.DataFrame()
                 save_state()
-                st.success("Tutti i voti della stagione 2026/27 sono stati cancellati.")
+                st.session_state["_stat_flash"] = "Tutti i voti della stagione 2026/27 sono stati cancellati."
                 st.rerun()
 
         st.markdown("---")
