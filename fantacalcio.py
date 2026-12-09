@@ -13,6 +13,7 @@ import random
 import hashlib
 import html
 import base64
+import re
 
 # ============================================================
 # CONFIGURAZIONE
@@ -702,6 +703,7 @@ class StateManager:
             "giocatori_db": st.session_state.giocatori_db.copy(),
             "stats_storiche": st.session_state.stats_storiche.copy() if not st.session_state.stats_storiche.empty else pd.DataFrame(),
             "stats_per_stagione": {k: v.copy() for k, v in st.session_state.get("stats_per_stagione", {}).items()},
+            "stats_giornate_2627": pickle.loads(pickle.dumps(st.session_state.get("stats_giornate_2627", []))),
             "crediti_iniziali": st.session_state.get("crediti_iniziali", CREDITI_INIZIALI),
             "quotazioni_2025_26": st.session_state.quotazioni_2025_26.copy() if not st.session_state.quotazioni_2025_26.empty else pd.DataFrame(),
             "wizard_completato": st.session_state.get("wizard_completato", False),
@@ -725,6 +727,7 @@ class StateManager:
         st.session_state.giocatori_db = migra_db_consigli(st.session_state.giocatori_db)
         st.session_state.stats_storiche = snap["stats_storiche"]
         st.session_state.stats_per_stagione = snap["stats_per_stagione"]
+        st.session_state.stats_giornate_2627 = snap.get("stats_giornate_2627", [])
         st.session_state.crediti_iniziali = snap["crediti_iniziali"]
         st.session_state.quotazioni_2025_26 = snap["quotazioni_2025_26"]
         st.session_state.wizard_completato = snap["wizard_completato"]
@@ -744,6 +747,7 @@ class StateManager:
             "giocatori_db": st.session_state.giocatori_db,
             "stats_storiche": st.session_state.stats_storiche,
             "stats_per_stagione": st.session_state.get("stats_per_stagione", {}),
+            "stats_giornate_2627": st.session_state.get("stats_giornate_2627", []),
             "crediti_iniziali": st.session_state.get("crediti_iniziali", CREDITI_INIZIALI),
             "quotazioni_2025_26": st.session_state.quotazioni_2025_26,
             "wizard_completato": st.session_state.get("wizard_completato", False),
@@ -800,6 +804,7 @@ class StateManager:
         st.session_state.giocatori_db = migra_db_consigli(st.session_state.giocatori_db)
         st.session_state.stats_storiche = data.get("stats_storiche", pd.DataFrame())
         st.session_state.stats_per_stagione = data.get("stats_per_stagione", {})
+        st.session_state.stats_giornate_2627 = data.get("stats_giornate_2627", [])
         st.session_state.crediti_iniziali = data.get("crediti_iniziali", CREDITI_INIZIALI)
         st.session_state.quotazioni_2025_26 = data.get("quotazioni_2025_26", pd.DataFrame())
         st.session_state.wizard_completato = data.get("wizard_completato", False)
@@ -831,6 +836,7 @@ def save_state():
                 "giocatori_db": st.session_state.giocatori_db,
                 "stats_storiche": st.session_state.stats_storiche,
                 "stats_per_stagione": st.session_state.get("stats_per_stagione", {}),
+                "stats_giornate_2627": st.session_state.get("stats_giornate_2627", []),
                 "crediti_iniziali": st.session_state.get("crediti_iniziali", CREDITI_INIZIALI),
                 "quotazioni_2025_26": st.session_state.quotazioni_2025_26,
                 "wizard_completato": st.session_state.get("wizard_completato", False),
@@ -1599,6 +1605,337 @@ def _presenze_attese(nome, stats_2627):
     return 0
 
 
+# ============================================================
+# 📊 STATISTICHE STAGIONE 2026/27 — VOTI GIORNATA PER GIORNATA
+# ============================================================
+STATS_2627_COLS = [
+    "Giornata", "Nome", "Ruolo", "Squadra", "Voto", "Fantavoto", "Gol", "Assist",
+    "Gol_Subiti", "Rigori_Parati", "Rigori_Sbagliati", "Autogol",
+    "Ammonizioni", "Espulsioni", "Note",
+]
+STATS_2627_NUM = [
+    "Giornata", "Voto", "Fantavoto", "Gol", "Assist", "Gol_Subiti",
+    "Rigori_Parati", "Rigori_Sbagliati", "Autogol", "Ammonizioni", "Espulsioni",
+]
+
+
+def _stat_num(v):
+    """Converte un valore in numero, gestendo virgole, asterischi e 'SV'."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        try:
+            if pd.isna(v):
+                return None
+        except Exception:
+            pass
+        return float(v)
+    s = str(v).strip().lower().replace(",", ".")
+    if s in ("", "sv", "s.v.", "s.v", "n/d", "nd", "-", "—", "nan", "none"):
+        return None
+    s = s.replace("*", "").replace("+", "").strip()
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        return None
+    try:
+        return float(m.group(0))
+    except Exception:
+        return None
+
+
+def _stat_int(v):
+    n = _stat_num(v)
+    return int(n) if n is not None else 0
+
+
+def _stat_text(v):
+    """Testo pulito: None e valori mancanti diventano stringa vuota."""
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except Exception:
+        pass
+    s = str(v).strip()
+    return "" if s.lower() in ("nan", "none", "nat") else s
+
+
+def _fantavoto_calcolato(voto, gol=0, assist=0, gol_subiti=0, rigori_parati=0,
+                         rigori_sbagliati=0, autogol=0, ammonizioni=0, espulsioni=0,
+                         ruolo="C"):
+    """Fantavoto classico: bonus/malus standard del fantacalcio."""
+    if voto is None:
+        return None
+    fv = float(voto) + 3 * float(gol or 0) + float(assist or 0)
+    fv += 3 * float(rigori_parati or 0) - 3 * float(rigori_sbagliati or 0)
+    fv += -2 * float(autogol or 0) - 0.5 * float(ammonizioni or 0) - 1 * float(espulsioni or 0)
+    if str(ruolo).upper()[:1] == "P":
+        fv -= float(gol_subiti or 0)
+    return round(fv, 2)
+
+
+def _info_giocatore_db(nome):
+    """Ruolo e squadra di Serie A dal listone (con ricerca tollerante)."""
+    db = st.session_state.get("giocatori_db")
+    if db is None or getattr(db, "empty", True) or "Nome" not in db.columns:
+        return "", ""
+    nome = str(nome or "").strip()
+    if not nome:
+        return "", ""
+    match = db[db["Nome"].astype(str).str.lower() == nome.lower()]
+    if match.empty:
+        nm = fuzzy_match(nome, db["Nome"].astype(str).tolist())
+        if nm:
+            match = db[db["Nome"].astype(str) == nm]
+    if match.empty:
+        return "", ""
+    riga = match.iloc[0]
+    ruolo = str(riga.get("Ruolo", "") or "").strip().upper()[:1]
+    squadra = str(riga.get("Squadra_SerieA", "") or "").strip()
+    return ruolo, squadra
+
+
+def _riga_stat_pulita(riga):
+    """Normalizza una riga di statistica; ritorna None se manca il nome."""
+    nome = _stat_text(riga.get("Nome"))
+    if not nome:
+        return None
+    ruolo = _stat_text(riga.get("Ruolo")).upper()[:1]
+    squadra = _stat_text(riga.get("Squadra"))
+    if not ruolo or not squadra:
+        r_db, s_db = _info_giocatore_db(nome)
+        ruolo = ruolo or r_db
+        squadra = squadra or s_db
+    voto = _stat_num(riga.get("Voto"))
+    fantavoto = _stat_num(riga.get("Fantavoto"))
+    pulita = {
+        "Giornata": _stat_int(riga.get("Giornata")),
+        "Nome": nome,
+        "Ruolo": ruolo,
+        "Squadra": squadra,
+        "Voto": voto,
+        "Gol": _stat_int(riga.get("Gol")),
+        "Assist": _stat_int(riga.get("Assist")),
+        "Gol_Subiti": _stat_int(riga.get("Gol_Subiti")),
+        "Rigori_Parati": _stat_int(riga.get("Rigori_Parati")),
+        "Rigori_Sbagliati": _stat_int(riga.get("Rigori_Sbagliati")),
+        "Autogol": _stat_int(riga.get("Autogol")),
+        "Ammonizioni": _stat_int(riga.get("Ammonizioni")),
+        "Espulsioni": _stat_int(riga.get("Espulsioni")),
+        "Note": _stat_text(riga.get("Note")),
+    }
+    if fantavoto is None:
+        fantavoto = _fantavoto_calcolato(
+            voto, pulita["Gol"], pulita["Assist"], pulita["Gol_Subiti"],
+            pulita["Rigori_Parati"], pulita["Rigori_Sbagliati"], pulita["Autogol"],
+            pulita["Ammonizioni"], pulita["Espulsioni"], ruolo,
+        )
+    pulita["Fantavoto"] = fantavoto
+    return pulita
+
+
+def _get_giornate_df():
+    """DataFrame dei voti giornata per giornata della stagione 2026/27."""
+    righe = st.session_state.get("stats_giornate_2627", [])
+    if isinstance(righe, pd.DataFrame):
+        df = righe.copy()
+    elif righe:
+        df = pd.DataFrame(righe)
+    else:
+        return pd.DataFrame(columns=STATS_2627_COLS)
+    for c in STATS_2627_COLS:
+        if c not in df.columns:
+            df[c] = None
+    df = df[STATS_2627_COLS].copy()
+    df["Nome"] = df["Nome"].astype(str).str.strip()
+    df = df[df["Nome"].str.len() > 0]
+    df = df[~df["Nome"].str.lower().isin(["nan", "none"])]
+    for c in ["Ruolo", "Squadra", "Note"]:
+        df[c] = df[c].apply(_stat_text)
+    for c in STATS_2627_NUM:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df["Giornata"] = df["Giornata"].fillna(0).astype(int)
+    return df.reset_index(drop=True)
+
+
+def _aggrega_giornate_2627(df=None):
+    """Riepilogo per giocatore: presenze, voti, medie, bonus e forma."""
+    if df is None:
+        df = _get_giornate_df()
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.copy()
+    for c in ["Gol", "Assist", "Gol_Subiti", "Rigori_Parati", "Rigori_Sbagliati",
+              "Autogol", "Ammonizioni", "Espulsioni"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+    df["Voto"] = pd.to_numeric(df["Voto"], errors="coerce")
+    df["Fantavoto"] = pd.to_numeric(df["Fantavoto"], errors="coerce")
+    mancante = df["Fantavoto"].isna()
+    if mancante.any():
+        df.loc[mancante, "Fantavoto"] = df[mancante].apply(
+            lambda r: _fantavoto_calcolato(
+                r.get("Voto"), r.get("Gol"), r.get("Assist"), r.get("Gol_Subiti"),
+                r.get("Rigori_Parati"), r.get("Rigori_Sbagliati"), r.get("Autogol"),
+                r.get("Ammonizioni"), r.get("Espulsioni"), r.get("Ruolo", "C"),
+            ),
+            axis=1,
+        )
+    df["_bonus"] = (3 * df["Gol"] + df["Assist"] + 3 * df["Rigori_Parati"]
+                    - 3 * df["Rigori_Sbagliati"] - 2 * df["Autogol"]
+                    - 0.5 * df["Ammonizioni"] - df["Espulsioni"])
+
+    def _primo_testo(serie):
+        for x in serie:
+            if pd.notna(x) and str(x).strip():
+                return str(x).strip()
+        return ""
+
+    agg = df.groupby("Nome", as_index=False).agg(
+        Ruolo=("Ruolo", _primo_testo),
+        Squadra=("Squadra", _primo_testo),
+        Presenze=("Voto", lambda s: int(s.notna().sum())),
+        SV=("Voto", lambda s: int(s.isna().sum())),
+        Media_Voto=("Voto", "mean"),
+        FantaMedia=("Fantavoto", "mean"),
+        Gol=("Gol", "sum"),
+        Assist=("Assist", "sum"),
+        Gol_Subiti=("Gol_Subiti", "sum"),
+        Rigori_Parati=("Rigori_Parati", "sum"),
+        Rigori_Sbagliati=("Rigori_Sbagliati", "sum"),
+        Autogol=("Autogol", "sum"),
+        Ammonizioni=("Ammonizioni", "sum"),
+        Espulsioni=("Espulsioni", "sum"),
+        Voto_Min=("Voto", "min"),
+        Voto_Max=("Voto", "max"),
+        Bonus=("_bonus", "sum"),
+        Ultima_Giornata=("Giornata", "max"),
+    )
+    forme = {}
+    for nome, g in df.groupby("Nome"):
+        s = g.sort_values("Giornata")["Fantavoto"].dropna().tail(3)
+        forme[nome] = round(float(s.mean()), 2) if len(s) else None
+    agg["Forma_Ultime3"] = agg["Nome"].map(forme)
+    for c in ["Media_Voto", "FantaMedia", "Forma_Ultime3", "Bonus"]:
+        agg[c] = pd.to_numeric(agg[c], errors="coerce").round(2)
+    return agg
+
+
+def _sync_stats_storiche_2627(agg=None):
+    """Porta i totali 2026/27 dentro le statistiche storiche (compatibilità)."""
+    if agg is None:
+        agg = _aggrega_giornate_2627()
+    if agg is None or agg.empty:
+        return
+    out = agg.rename(columns={"Presenze": "Partite"}).copy()
+    out["Stagione"] = "2026-27"
+    keep = [
+        "Nome", "Stagione", "Ruolo", "Squadra", "Partite", "SV", "Media_Voto",
+        "FantaMedia", "Gol", "Assist", "Gol_Subiti", "Rigori_Parati",
+        "Rigori_Sbagliati", "Autogol", "Ammonizioni", "Espulsioni",
+        "Voto_Min", "Voto_Max", "Bonus", "Forma_Ultime3", "Ultima_Giornata",
+    ]
+    out = out[[c for c in keep if c in out.columns]]
+    sps = st.session_state.setdefault("stats_per_stagione", {})
+    esistente = sps.get("2026-27")
+    if isinstance(esistente, pd.DataFrame) and not esistente.empty and "Nome" in esistente.columns:
+        base = esistente.copy()
+        chiave_base = base["Nome"].astype(str).str.lower()
+        nomi_nuovi = out["Nome"].astype(str).str.lower()
+        vecchie_righe = base[chiave_base.isin(nomi_nuovi)]
+        base = base[~chiave_base.isin(nomi_nuovi)]
+        if not vecchie_righe.empty:
+            vecchie_righe = vecchie_righe.drop_duplicates(subset="Nome")
+            indice_vecchio = vecchie_righe.set_index(vecchie_righe["Nome"].astype(str).str.lower())
+            chiave_out = out["Nome"].astype(str).str.lower()
+            for colonna in vecchie_righe.columns:
+                valori_vecchi = chiave_out.map(indice_vecchio[colonna])
+                if colonna not in out.columns:
+                    out[colonna] = valori_vecchi
+                else:
+                    out[colonna] = out[colonna].where(out[colonna].notna(), valori_vecchi)
+        merged = pd.concat([base, out], ignore_index=True, sort=False)
+    else:
+        merged = out
+    sps["2026-27"] = merged
+    tutti = [d for d in sps.values() if isinstance(d, pd.DataFrame) and not d.empty]
+    st.session_state.stats_storiche = pd.concat(tutti, ignore_index=True, sort=False) if tutti else pd.DataFrame()
+
+
+def _salva_giornate_2627(righe):
+    """Salva i voti giornata per giornata e riallinea le statistiche storiche."""
+    st.session_state.stats_giornate_2627 = righe
+    _sync_stats_storiche_2627()
+    save_state()
+
+
+def _leggi_file_stats(uploaded):
+    """Legge un CSV/Excel caricato dall'utente in modo tollerante."""
+    nome_file = str(getattr(uploaded, "name", "")).lower()
+    if nome_file.endswith(".csv"):
+        raw = uploaded.getvalue()
+        for enc in ("utf-8-sig", "utf-8", "latin-1"):
+            try:
+                return pd.read_csv(io.BytesIO(raw), sep=None, engine="python", encoding=enc, on_bad_lines="skip")
+            except Exception:
+                continue
+        return None
+    return pd.read_excel(uploaded)
+
+
+STATS_2627_ALIASES = {
+    "Giornata": ["giornata", "giornate", "turno", "matchday", "md"],
+    "Nome": ["nome", "giocatore", "calciatore", "player", "name", "cognome"],
+    "Ruolo": ["ruolo", "role", "pos", "posizione"],
+    "Squadra": ["squadra", "team", "club", "squadra serie a", "squadra_seriea"],
+    "Voto": ["voto", "voti", "vote", "rating"],
+    "Fantavoto": ["fantavoto", "fanta voto", "fantamedia", "fanta media", "fv", "fm"],
+    "Gol_Subiti": ["gol subiti", "goal subiti", "reti subite", "gs"],
+    "Gol": ["gol", "goal", "reti", "gf", "goals"],
+    "Assist": ["assist", "assistenza", "ass"],
+    "Rigori_Parati": ["rigori parati", "rigore parato", "rig parati", "rp"],
+    "Rigori_Sbagliati": ["rigori sbagliati", "rigore sbagliato", "rig sbagliati", "rs"],
+    "Autogol": ["autogol", "autorete", "ag"],
+    "Ammonizioni": ["ammonizioni", "ammonizione", "gialli", "giallo", "yellow"],
+    "Espulsioni": ["espulsioni", "espulsione", "rossi", "rosso", "red"],
+    "Note": ["note", "annotazioni", "commento"],
+}
+
+
+def _mappa_colonne_2627(colonne):
+    """Riconosce automaticamente le colonne di un file statistiche."""
+    usate = set()
+    mappa = {}
+    for chiave in ["Giornata", "Nome", "Fantavoto", "Voto", "Gol_Subiti", "Gol", "Assist",
+                   "Ruolo", "Squadra", "Rigori_Parati", "Rigori_Sbagliati", "Autogol",
+                   "Ammonizioni", "Espulsioni", "Note"]:
+        alias = STATS_2627_ALIASES.get(chiave, [])
+        trovata = None
+        for a in alias:
+            for c in colonne:
+                if c in usate:
+                    continue
+                if str(c).strip().lower() == a:
+                    trovata = c
+                    break
+            if trovata is not None:
+                break
+        if trovata is None:
+            for a in alias:
+                for c in colonne:
+                    if c in usate:
+                        continue
+                    if a in str(c).strip().lower():
+                        trovata = c
+                        break
+                if trovata is not None:
+                    break
+        if trovata is not None:
+            mappa[chiave] = trovata
+            usate.add(trovata)
+    return mappa
+
+
 def calcola_value_score(g_info, stats_2627=None):
     """Indice affare: quanto rende un giocatore rispetto a quanto costa.
 
@@ -2032,12 +2369,16 @@ def _build_stats_html(nome, stats_per_stagione):
     r = match.iloc[0]
     gol_fatti = _stat_value(r, ["Gol", "Goal", "Gol fatti", "Goal fatti", "Reti", "GF", "I gF", "Reti fatte"])
     gol_subiti = _stat_value(r, ["Gol subiti", "Goal subiti", "GS", "I GS", "Reti subite"])
+    presenze = _stat_value(r, ["Partite", "Presenze", "PG", "P", "Voti"])
+    senza_voto = _stat_value(r, ["SV", "Senza voto", "S.V."], default=0)
     ammonizioni = _stat_value(r, ["Ammonizioni", "Cartellini gialli", "Gialli", "Amm"])
     espulsioni = _stat_value(r, ["Espulsioni", "Cartellini rossi", "Rossi", "Esp"])
     media_voto = _stat_value(r, ["Media Voto", "Media voto", "MV", "Voto medio"])
     fantamedia = _stat_value(r, ["FantaMedia", "Fanta Media", "FM"])
 
     stats = [
+        ("🏃", "Presenze", presenze, "#4ea1ff"),
+        ("🪑", "SV", senza_voto, "#9aa4b2"),
         ("⚽", "Gol fatti", gol_fatti, "#00d26a"),
         ("🥅", "Gol subiti", gol_subiti, "#ef4444"),
         ("🟨", "Ammonizioni", ammonizioni, "#eab308"),
@@ -2053,7 +2394,7 @@ def _build_stats_html(nome, stats_per_stagione):
         for icon, label, value, color in stats
     )
     return f'''<div style="font-size:0.72em;color:#888;margin-bottom:7px;">STAGIONE 2026/2027</div>
-        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;">{cards}</div>'''
+        <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;">{cards}</div>'''
 
 
 
@@ -2185,6 +2526,7 @@ if "initialized" not in st.session_state:
     st.session_state.stats_storiche = pd.DataFrame()
     st.session_state.quotazioni_2025_26 = pd.DataFrame()
     st.session_state.stats_per_stagione = {}
+    st.session_state.stats_giornate_2627 = []
     st.session_state.wizard_completato = False
     st.session_state.crediti_iniziali = CREDITI_INIZIALI
     st.session_state._riepiloghi_dirty = True
@@ -2416,6 +2758,7 @@ with st.sidebar:
         "giocatori_db": st.session_state.giocatori_db.to_dict(orient="records"),
         "stats_storiche": st.session_state.stats_storiche.to_dict(orient="records") if not st.session_state.stats_storiche.empty else [],
         "stats_per_stagione": {k: v.to_dict(orient="records") for k, v in st.session_state.get("stats_per_stagione", {}).items()},
+        "stats_giornate_2627": st.session_state.get("stats_giornate_2627", []),
         "quotazioni_2025_26": st.session_state.quotazioni_2025_26.to_dict(orient="records") if not st.session_state.quotazioni_2025_26.empty else [],
         "crediti_iniziali": st.session_state.get("crediti_iniziali", CREDITI_INIZIALI),
         "wizard_completato": st.session_state.get("wizard_completato", False),
@@ -2460,6 +2803,7 @@ with st.sidebar:
                 st.session_state.stats_per_stagione = {}
                 for stag, records in data.get("stats_per_stagione", {}).items():
                     st.session_state.stats_per_stagione[stag] = pd.DataFrame(records) if records else pd.DataFrame()
+                st.session_state.stats_giornate_2627 = data.get("stats_giornate_2627", [])
                 q25 = data.get("quotazioni_2025_26", [])
                 st.session_state.quotazioni_2025_26 = pd.DataFrame(q25) if q25 else pd.DataFrame()
                 st.session_state.crediti_iniziali = data.get("crediti_iniziali", CREDITI_INIZIALI)
@@ -2551,6 +2895,7 @@ menu = st.radio(
         "⚖️ Migliora Rosa",
         "🎭 Profilo Bonus/Continuità",
         "💎 Affari",
+        "📊 Statistiche 2026/27",
         "📈 Statistiche Storiche",
         "⚙️ Importa & Esporta"
     ],
@@ -4825,11 +5170,548 @@ if menu == "📋 Rose & Contratti":
         st.dataframe(pd.DataFrame(diff_rows), use_container_width=True, hide_index=True)
 
 # ============================================================
+# 5B. STATISTICHE STAGIONE 2026/27 (VOTI GIORNATA PER GIORNATA)
+# ============================================================
+if menu == "📊 Statistiche 2026/27":
+    st.header("📊 Statistiche Stagione 2026/27")
+    st.caption(
+        "Registra i voti giornata per giornata: vedi quante volte ogni giocatore ha giocato "
+        "e preso voto, la media, la fantamedia e come sta rendendo nel corso della stagione."
+    )
+
+    df_giornate = _get_giornate_df()
+    agg_stagione = _aggrega_giornate_2627(df_giornate)
+
+    media_generale = df_giornate["Voto"].mean() if not df_giornate.empty else 0
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Giornate coperte", int(df_giornate["Giornata"].nunique()) if not df_giornate.empty else 0)
+    k2.metric("Voti registrati", int(df_giornate["Voto"].notna().sum()) if not df_giornate.empty else 0)
+    k3.metric("Giocatori monitorati", int(len(agg_stagione)) if not agg_stagione.empty else 0)
+    k4.metric("Media voto stagione", f"{media_generale:.2f}" if pd.notna(media_generale) else "—")
+
+    tabs_stat = st.tabs([
+        "➕ Inserisci voto",
+        "⬆️ Importa file",
+        "📊 Classifica stagione",
+        "📈 Andamento giocatore",
+        "🗑️ Gestione & Export",
+    ])
+
+    # --------------------------------------------------------
+    # TAB 1 — INSERIMENTO MANUALE
+    # --------------------------------------------------------
+    with tabs_stat[0]:
+        st.subheader("Inserisci il voto di una giornata")
+        st.caption("Scegli il giocatore, inserisci il voto e gli eventuali bonus. Se la stessa giornata è già presente, viene aggiornata.")
+
+        nomi_listone = []
+        if "giocatori_db" in st.session_state and "Nome" in st.session_state.giocatori_db.columns:
+            nomi_listone = sorted(set(st.session_state.giocatori_db["Nome"].astype(str).tolist()))
+
+        c1, c2, c3 = st.columns([1, 2, 2])
+        with c1:
+            giornata_nuova = st.number_input(
+                "Giornata", min_value=1, max_value=38,
+                value=(int(df_giornate["Giornata"].max()) + 1 if not df_giornate.empty else 1),
+                step=1, key="stat_giornata_new",
+            )
+        with c2:
+            scelta_nome = st.selectbox("Giocatore dal listone", ["— seleziona —"] + nomi_listone, key="stat_nome_sel")
+        with c3:
+            nome_libero = st.text_input("Oppure scrivi il nome", key="stat_nome_libero", placeholder="Es. Mario Rossi")
+
+        nome_scelto = nome_libero.strip() or (scelta_nome if scelta_nome != "— seleziona —" else "")
+        chiave_nome = re.sub(r"[^A-Za-z0-9_]", "_", nome_scelto or "x")
+        ruolo_db, squadra_db = _info_giocatore_db(nome_scelto) if nome_scelto else ("", "")
+
+        c4, c5, c6 = st.columns(3)
+        with c4:
+            senza_voto = st.checkbox("Senza voto (SV)", key="stat_sv")
+            voto_nuovo = st.number_input(
+                "Voto", min_value=0.0, max_value=10.0, value=6.0, step=0.25,
+                disabled=senza_voto, key="stat_voto",
+            )
+            voto_val = None if senza_voto else float(voto_nuovo)
+        with c5:
+            ruolo_nuovo = st.selectbox(
+                "Ruolo", ["P", "D", "C", "A"],
+                index=(["P", "D", "C", "A"].index(ruolo_db) if ruolo_db in ("P", "D", "C", "A") else 2),
+                key=f"stat_ruolo_{chiave_nome}",
+            )
+            squadra_nuova = st.text_input(
+                "Squadra Serie A", value=squadra_db, key=f"stat_squadra_{chiave_nome}"
+            )
+        with c6:
+            auto_fantavoto = st.checkbox("Calcola il fantavoto", value=True, key="stat_auto_fv")
+            fantavoto_manuale = st.number_input(
+                "Fantavoto", min_value=-20.0, max_value=30.0, value=6.0, step=0.25,
+                disabled=auto_fantavoto, key="stat_fv_manuale",
+            )
+
+        with st.expander("⚽ Bonus e malus della giornata", expanded=False):
+            b1, b2, b3, b4 = st.columns(4)
+            with b1:
+                gol_nuovo = st.number_input("Gol", min_value=0, max_value=10, value=0, step=1, key="stat_gol")
+                assist_nuovo = st.number_input("Assist", min_value=0, max_value=10, value=0, step=1, key="stat_assist")
+            with b2:
+                gol_subiti_nuovo = st.number_input("Gol subiti (portiere)", min_value=0, max_value=15, value=0, step=1, key="stat_gs")
+                rig_parati_nuovo = st.number_input("Rigori parati", min_value=0, max_value=5, value=0, step=1, key="stat_rp")
+            with b3:
+                rig_sbagliati_nuovo = st.number_input("Rigori sbagliati", min_value=0, max_value=5, value=0, step=1, key="stat_rs")
+                autogol_nuovo = st.number_input("Autogol", min_value=0, max_value=5, value=0, step=1, key="stat_ag")
+            with b4:
+                amm_nuovo = st.number_input("Ammonizioni", min_value=0, max_value=2, value=0, step=1, key="stat_amm")
+                esp_nuovo = st.number_input("Espulsioni", min_value=0, max_value=1, value=0, step=1, key="stat_esp")
+
+        nota_nuova = st.text_input("Nota (facoltativa)", key="stat_nota", placeholder="Es. entrato al 60', rigore parato...")
+
+        fv_calcolato = _fantavoto_calcolato(
+            voto_val, gol_nuovo, assist_nuovo, gol_subiti_nuovo, rig_parati_nuovo,
+            rig_sbagliati_nuovo, autogol_nuovo, amm_nuovo, esp_nuovo, ruolo_nuovo,
+        )
+        fv_finale = fv_calcolato if auto_fantavoto else float(fantavoto_manuale)
+        anteprima = f"**{nome_scelto or '—'}** · Giornata {int(giornata_nuova)} · "
+        anteprima += ("SV" if voto_val is None else f"Voto {voto_val:.2f}")
+        anteprima += " · " + (f"Fantavoto {fv_finale:.2f}" if fv_finale is not None else "Fantavoto —")
+        st.info(anteprima)
+
+        if st.button("💾 Salva voto", type="primary", use_container_width=True, key="stat_salva_voto"):
+            if not nome_scelto:
+                st.error("Seleziona un giocatore o scrivi il suo nome prima di salvare.")
+            else:
+                nuova_riga = _riga_stat_pulita({
+                    "Giornata": int(giornata_nuova), "Nome": nome_scelto, "Ruolo": ruolo_nuovo,
+                    "Squadra": squadra_nuova, "Voto": voto_val, "Fantavoto": fv_finale,
+                    "Gol": gol_nuovo, "Assist": assist_nuovo, "Gol_Subiti": gol_subiti_nuovo,
+                    "Rigori_Parati": rig_parati_nuovo, "Rigori_Sbagliati": rig_sbagliati_nuovo,
+                    "Autogol": autogol_nuovo, "Ammonizioni": amm_nuovo, "Espulsioni": esp_nuovo,
+                    "Note": nota_nuova,
+                })
+                if nuova_riga is None:
+                    st.error("Manca il nome del giocatore: controlla i dati inseriti.")
+                else:
+                    righe_attuali = st.session_state.get("stats_giornate_2627", [])
+                    righe_attuali = [
+                        r for r in righe_attuali
+                        if not (
+                            str(r.get("Nome", "")).strip().lower() == nuova_riga["Nome"].lower()
+                            and _stat_int(r.get("Giornata")) == nuova_riga["Giornata"]
+                        )
+                    ]
+                    righe_attuali.append(nuova_riga)
+                    _salva_giornate_2627(righe_attuali)
+                    st.success(f"Voto salvato per {nuova_riga['Nome']} — Giornata {nuova_riga['Giornata']}.")
+                    st.rerun()
+
+        if not df_giornate.empty:
+            st.markdown("---")
+            st.subheader("Ultimi voti inseriti")
+            ultimi = df_giornate.sort_values(["Giornata", "Nome"], ascending=[False, True]).head(8)
+            st.dataframe(
+                ultimi[["Giornata", "Nome", "Ruolo", "Squadra", "Voto", "Fantavoto", "Gol", "Assist"]],
+                use_container_width=True, hide_index=True,
+            )
+
+    # --------------------------------------------------------
+    # TAB 2 — IMPORTA FILE
+    # --------------------------------------------------------
+    with tabs_stat[1]:
+        st.subheader("Importa le statistiche della stagione")
+        st.caption("Va bene un CSV o un Excel con una riga per giocatore e giornata. Le colonne vengono riconosciute in automatico e puoi correggerle qui sotto.")
+
+        modello = pd.DataFrame([{
+            "Giornata": 1, "Nome": "Esempio Rossi", "Ruolo": "C", "Squadra": "Inter",
+            "Voto": 6.5, "Fantavoto": 6.5, "Gol": 0, "Assist": 0, "Gol_Subiti": 0,
+            "Rigori_Parati": 0, "Rigori_Sbagliati": 0, "Autogol": 0,
+            "Ammonizioni": 0, "Espulsioni": 0, "Note": "",
+        }])
+        st.download_button(
+            "⬇️ Scarica modello CSV",
+            modello.to_csv(index=False).encode("utf-8"),
+            "modello_statistiche_2026_27.csv", "text/csv",
+            key="stat_dl_modello",
+        )
+
+        file_stat = st.file_uploader("File statistiche (CSV o Excel)", type=["csv", "xlsx", "xls"], key="stat_file_upload")
+        if file_stat is not None:
+            try:
+                df_import = _leggi_file_stats(file_stat)
+            except Exception:
+                df_import = None
+            if df_import is None or df_import.empty:
+                st.error("Non riesco a leggere il file. Controlla che sia un CSV o un Excel valido.")
+            else:
+                df_import.columns = [str(c).strip() for c in df_import.columns]
+                auto_map = _mappa_colonne_2627(list(df_import.columns))
+                opzioni_col = ["—"] + list(df_import.columns)
+
+                def _idx_col(target):
+                    return opzioni_col.index(auto_map[target]) if target in auto_map else 0
+
+                st.markdown("**Abbinamento colonne**")
+                m1, m2, m3, m4 = st.columns(4)
+                with m1:
+                    col_giornata = st.selectbox("Giornata", opzioni_col, index=_idx_col("Giornata"), key="stat_imp_g")
+                with m2:
+                    col_nome = st.selectbox("Nome giocatore", opzioni_col, index=_idx_col("Nome"), key="stat_imp_nome")
+                with m3:
+                    col_voto = st.selectbox("Voto", opzioni_col, index=_idx_col("Voto"), key="stat_imp_voto")
+                with m4:
+                    col_fv = st.selectbox("Fantavoto", opzioni_col, index=_idx_col("Fantavoto"), key="stat_imp_fv")
+
+                extra_map = {k: v for k, v in auto_map.items() if k not in ("Giornata", "Nome", "Voto", "Fantavoto")}
+                if extra_map:
+                    st.caption("Riconosciute anche: " + ", ".join(f"{k} ← {v}" for k, v in extra_map.items()))
+
+                if col_giornata == "—":
+                    giornata_default = st.number_input(
+                        "Giornata da assegnare a tutte le righe del file",
+                        min_value=1, max_value=38, value=1, step=1, key="stat_imp_g_default",
+                    )
+                else:
+                    giornata_default = 1
+
+                if col_nome == "—":
+                    st.error("Seleziona la colonna che contiene il nome del giocatore.")
+                else:
+                    righe_import = []
+                    for _, riga_file in df_import.iterrows():
+                        valore_nome = riga_file.get(col_nome)
+                        if pd.isna(valore_nome) or not str(valore_nome).strip():
+                            continue
+                        riga_grezza = {"Nome": valore_nome}
+                        riga_grezza["Giornata"] = (
+                            riga_file.get(col_giornata) if col_giornata != "—" else giornata_default
+                        )
+                        if col_voto != "—":
+                            riga_grezza["Voto"] = riga_file.get(col_voto)
+                        if col_fv != "—":
+                            riga_grezza["Fantavoto"] = riga_file.get(col_fv)
+                        for target, colonna in extra_map.items():
+                            riga_grezza[target] = riga_file.get(colonna)
+                        pulita = _riga_stat_pulita(riga_grezza)
+                        if pulita is not None:
+                            righe_import.append(pulita)
+
+                    if not righe_import:
+                        st.warning("Nessuna riga valida trovata: controlla le colonne selezionate.")
+                    else:
+                        dedup = {}
+                        for r in righe_import:
+                            dedup[(r["Giornata"], r["Nome"].lower())] = r
+                        righe_import = list(dedup.values())
+                        st.success(f"Ho letto {len(righe_import)} righe valide ({len(df_import)} righe nel file).")
+                        st.dataframe(pd.DataFrame(righe_import).head(10), use_container_width=True, hide_index=True)
+
+                        modo_import = st.radio(
+                            "Come vuoi importarle?",
+                            ["Aggiungi o aggiorna", "Sostituisci le giornate del file", "Sostituisci tutta la stagione"],
+                            horizontal=True, key="stat_modo_import",
+                        )
+                        if st.button("⬆️ Importa ora", type="primary", use_container_width=True, key="stat_btn_import"):
+                            esistenti = st.session_state.get("stats_giornate_2627", [])
+                            if modo_import == "Sostituisci tutta la stagione":
+                                nuove_righe = righe_import
+                            elif modo_import == "Sostituisci le giornate del file":
+                                giornate_file = {r["Giornata"] for r in righe_import}
+                                nuove_righe = [
+                                    r for r in esistenti if _stat_int(r.get("Giornata")) not in giornate_file
+                                ] + righe_import
+                            else:
+                                chiavi = {(r["Giornata"], r["Nome"].lower()) for r in righe_import}
+                                nuove_righe = [
+                                    r for r in esistenti
+                                    if (_stat_int(r.get("Giornata")), str(r.get("Nome", "")).strip().lower()) not in chiavi
+                                ] + righe_import
+                            _salva_giornate_2627(nuove_righe)
+                            st.success(f"Importate {len(righe_import)} righe per la stagione 2026/27.")
+                            st.rerun()
+
+    # --------------------------------------------------------
+    # TAB 3 — CLASSIFICA STAGIONE
+    # --------------------------------------------------------
+    with tabs_stat[2]:
+        if agg_stagione.empty:
+            st.info("Non ci sono ancora voti per la stagione 2026/27. Inseriscili o importali dalla scheda corrispondente.")
+        else:
+            st.subheader("Classifica stagione")
+            st.caption("Presenze = volte in cui il giocatore ha preso il voto. SV = volte senza voto.")
+
+            f1, f2, f3, f4 = st.columns([2, 1, 1, 1])
+            with f1:
+                ricerca = st.text_input("Cerca giocatore", key="stat_ricerca")
+            with f2:
+                ruoli_disponibili = sorted([r for r in agg_stagione["Ruolo"].dropna().astype(str).unique() if r.strip()])
+                filtro_ruoli = st.multiselect("Ruolo", ruoli_disponibili, key="stat_filtro_ruoli")
+            with f3:
+                squadre_disponibili = sorted([s for s in agg_stagione["Squadra"].dropna().astype(str).unique() if s.strip()])
+                filtro_squadre = st.multiselect("Squadra", squadre_disponibili, key="stat_filtro_squadre")
+            with f4:
+                ordinamento = st.selectbox(
+                    "Ordina per", ["FantaMedia", "Media_Voto", "Presenze", "Gol", "Assist", "Bonus", "Forma_Ultime3"],
+                    key="stat_ordinamento",
+                )
+
+            pres_max = int(agg_stagione["Presenze"].max()) if not agg_stagione.empty else 0
+            min_presenze = 0
+            if pres_max > 0:
+                min_presenze = st.slider("Presenze minime", 0, pres_max, 0, key="stat_min_pres")
+
+            vista = agg_stagione.copy()
+            if ricerca.strip():
+                vista = vista[vista["Nome"].str.lower().str.contains(ricerca.strip().lower(), na=False)]
+            if filtro_ruoli:
+                vista = vista[vista["Ruolo"].astype(str).isin(filtro_ruoli)]
+            if filtro_squadre:
+                vista = vista[vista["Squadra"].astype(str).isin(filtro_squadre)]
+            vista = vista[vista["Presenze"] >= min_presenze]
+            vista = vista.sort_values([ordinamento, "FantaMedia"], ascending=False)
+
+            if vista.empty:
+                st.warning("Nessun giocatore corrisponde ai filtri scelti.")
+            else:
+                top_fm = vista.iloc[0]
+                top_pres = vista.sort_values("Presenze", ascending=False).iloc[0]
+                top_gol = vista.sort_values("Gol", ascending=False).iloc[0]
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Migliore fantamedia", f"{top_fm['FantaMedia']:.2f}", help=f"{top_fm['Nome']} ({int(top_fm['Presenze'])} presenze)")
+                m2.metric("Più presente", f"{int(top_pres['Presenze'])} voti", help=str(top_pres["Nome"]))
+                m3.metric("Capocannoniere", f"{int(top_gol['Gol'])} gol", help=str(top_gol["Nome"]))
+
+                colonne_vista = [
+                    "Nome", "Ruolo", "Squadra", "Presenze", "SV", "Media_Voto", "FantaMedia",
+                    "Gol", "Assist", "Bonus", "Forma_Ultime3", "Voto_Min", "Voto_Max", "Ultima_Giornata",
+                ]
+                st.dataframe(
+                    vista[[c for c in colonne_vista if c in vista.columns]],
+                    use_container_width=True, hide_index=True,
+                    column_config={
+                        "Nome": st.column_config.TextColumn("Giocatore"),
+                        "Presenze": st.column_config.NumberColumn("Presenze (con voto)", step=1),
+                        "SV": st.column_config.NumberColumn("SV", step=1),
+                        "Media_Voto": st.column_config.NumberColumn("Media voto", format="%.2f"),
+                        "FantaMedia": st.column_config.NumberColumn("Fantamedia", format="%.2f"),
+                        "Bonus": st.column_config.NumberColumn("Bonus totali", format="%.1f"),
+                        "Forma_Ultime3": st.column_config.NumberColumn("Forma (ultime 3)", format="%.2f"),
+                        "Voto_Min": st.column_config.NumberColumn("Voto min", format="%.2f"),
+                        "Voto_Max": st.column_config.NumberColumn("Voto max", format="%.2f"),
+                        "Ultima_Giornata": st.column_config.NumberColumn("Ultima giornata", step=1),
+                    },
+                )
+
+                st.download_button(
+                    "⬇️ Scarica classifica CSV",
+                    vista.to_csv(index=False).encode("utf-8"),
+                    f"classifica_2026_27_{datetime.now().strftime('%Y%m%d')}.csv",
+                    "text/csv", key="stat_dl_classifica",
+                )
+
+                st.markdown("---")
+                g1, g2 = st.columns(2)
+                with g1:
+                    st.markdown("**Top 10 per fantamedia**")
+                    st.bar_chart(vista.sort_values("FantaMedia", ascending=False).head(10).set_index("Nome")["FantaMedia"])
+                    st.markdown("**Top 10 per gol**")
+                    st.bar_chart(vista.sort_values("Gol", ascending=False).head(10).set_index("Nome")["Gol"])
+                with g2:
+                    st.markdown("**Top 10 per presenze**")
+                    st.bar_chart(vista.sort_values("Presenze", ascending=False).head(10).set_index("Nome")["Presenze"])
+                    st.markdown("**Top 10 per assist**")
+                    st.bar_chart(vista.sort_values("Assist", ascending=False).head(10).set_index("Nome")["Assist"])
+
+    # --------------------------------------------------------
+    # TAB 4 — ANDAMENTO GIOCATORE
+    # --------------------------------------------------------
+    with tabs_stat[3]:
+        if df_giornate.empty:
+            st.info("Non ci sono ancora dati: inserisci o importa i voti per vedere l'andamento dei giocatori.")
+        else:
+            st.subheader("Andamento di un giocatore")
+            nomi_con_dati = sorted(df_giornate["Nome"].unique())
+            a1, a2 = st.columns([2, 3])
+            with a1:
+                giocatore_sel = st.selectbox("Giocatore", nomi_con_dati, key="stat_and_nome")
+            with a2:
+                confronti = st.multiselect(
+                    "Confronta con (facoltativo, max 3)",
+                    [n for n in nomi_con_dati if n != giocatore_sel],
+                    max_selections=3, key="stat_and_confronti",
+                )
+
+            dettaglio = df_giornate[df_giornate["Nome"] == giocatore_sel].sort_values("Giornata")
+            voti_validi = dettaglio["Voto"].dropna()
+            fanta_validi = dettaglio["Fantavoto"].dropna()
+            presenze = int(voti_validi.count())
+            sv = int(dettaglio["Voto"].isna().sum())
+            media_voto = voti_validi.mean() if presenze else None
+            fantamedia = fanta_validi.mean() if len(fanta_validi) else None
+            forma3 = fanta_validi.tail(3).mean() if len(fanta_validi) else None
+
+            d1, d2, d3, d4, d5, d6 = st.columns(6)
+            d1.metric("Presenze (con voto)", presenze)
+            d2.metric("SV", sv)
+            d3.metric("Media voto", f"{media_voto:.2f}" if pd.notna(media_voto) else "—")
+            d4.metric("Fantamedia", f"{fantamedia:.2f}" if pd.notna(fantamedia) else "—")
+            d5.metric("Forma ultime 3", f"{forma3:.2f}" if pd.notna(forma3) else "—")
+            d6.metric("Gol", int(dettaglio["Gol"].sum()))
+
+            if presenze and pd.notna(fantamedia):
+                base = fanta_validi.iloc[:3].mean() if len(fanta_validi) >= 3 else fanta_validi.mean()
+                delta_forma = (forma3 - base) if pd.notna(forma3) else 0
+                st.caption(
+                    f"Trend: {delta_forma:+.2f} di fantamedia nelle ultime 3 giornate rispetto alle prime. "
+                    f"Voto più basso {voti_validi.min():.2f}, più alto {voti_validi.max():.2f}."
+                )
+
+            st.markdown("**Fantavoto giornata per giornata**")
+            nomi_grafico = [giocatore_sel] + [n for n in confronti if n != giocatore_sel]
+            pivot_fv = df_giornate[df_giornate["Nome"].isin(nomi_grafico)].pivot_table(
+                index="Giornata", columns="Nome", values="Fantavoto", aggfunc="mean"
+            ).sort_index()
+            if not pivot_fv.empty:
+                st.line_chart(pivot_fv)
+
+            st.markdown(f"**Voto di {giocatore_sel}, giornata per giornata**")
+            serie_voto = dettaglio.set_index("Giornata")["Voto"].dropna()
+            if not serie_voto.empty:
+                st.line_chart(serie_voto)
+
+            c_and1, c_and2 = st.columns(2)
+            with c_and1:
+                st.markdown("**Fantavoto cumulato (curva di rendimento)**")
+                serie_cum = dettaglio.set_index("Giornata")["Fantavoto"].fillna(0).cumsum()
+                if not serie_cum.empty:
+                    st.line_chart(serie_cum)
+            with c_and2:
+                st.markdown("**Bonus e malus per giornata**")
+                bonus_giornata = dettaglio.assign(
+                    Bonus=3 * dettaglio["Gol"] + dettaglio["Assist"]
+                    + 3 * dettaglio["Rigori_Parati"] - 3 * dettaglio["Rigori_Sbagliati"]
+                    - 2 * dettaglio["Autogol"] - 0.5 * dettaglio["Ammonizioni"]
+                    - dettaglio["Espulsioni"]
+                ).set_index("Giornata")["Bonus"]
+                if not bonus_giornata.empty:
+                    st.bar_chart(bonus_giornata)
+
+            st.markdown("---")
+            st.subheader("Dettaglio giornate")
+            st.dataframe(
+                dettaglio[["Giornata", "Voto", "Fantavoto", "Gol", "Assist", "Gol_Subiti",
+                           "Rigori_Parati", "Rigori_Sbagliati", "Autogol", "Ammonizioni", "Espulsioni", "Note"]],
+                use_container_width=True, hide_index=True,
+            )
+
+    # --------------------------------------------------------
+    # TAB 5 — GESTIONE & EXPORT
+    # --------------------------------------------------------
+    with tabs_stat[4]:
+        st.subheader("Gestione dati stagione")
+        if df_giornate.empty:
+            st.info("Nessun dato presente per la stagione 2026/27.")
+        else:
+            st.markdown("**Modifica direttamente la tabella** (puoi anche aggiungere o togliere righe)")
+            df_modificabile = df_giornate.copy()
+            tabella_modificata = st.data_editor(
+                df_modificabile,
+                num_rows="dynamic",
+                use_container_width=True,
+                hide_index=True,
+                key="stat_editor_giornate",
+                column_config={
+                    "Giornata": st.column_config.NumberColumn("Giornata", min_value=0, max_value=38, step=1),
+                    "Ruolo": st.column_config.SelectboxColumn("Ruolo", options=["P", "D", "C", "A"]),
+                    "Voto": st.column_config.NumberColumn("Voto", min_value=0.0, max_value=10.0, step=0.25, format="%.2f"),
+                    "Fantavoto": st.column_config.NumberColumn("Fantavoto", min_value=-20.0, max_value=30.0, step=0.25, format="%.2f"),
+                    "Gol": st.column_config.NumberColumn("Gol", min_value=0, max_value=20, step=1),
+                    "Assist": st.column_config.NumberColumn("Assist", min_value=0, max_value=20, step=1),
+                    "Gol_Subiti": st.column_config.NumberColumn("Gol subiti", min_value=0, max_value=20, step=1),
+                    "Rigori_Parati": st.column_config.NumberColumn("Rig. parati", min_value=0, max_value=10, step=1),
+                    "Rigori_Sbagliati": st.column_config.NumberColumn("Rig. sbagliati", min_value=0, max_value=10, step=1),
+                    "Autogol": st.column_config.NumberColumn("Autogol", min_value=0, max_value=10, step=1),
+                    "Ammonizioni": st.column_config.NumberColumn("Ammonizioni", min_value=0, max_value=10, step=1),
+                    "Espulsioni": st.column_config.NumberColumn("Espulsioni", min_value=0, max_value=10, step=1),
+                },
+            )
+            if st.button("💾 Salva modifiche alla tabella", type="primary", use_container_width=True, key="stat_salva_tabella"):
+                righe_modificate = []
+                for _, riga_tab in tabella_modificata.iterrows():
+                    pulita = _riga_stat_pulita(riga_tab.to_dict())
+                    if pulita is not None:
+                        righe_modificate.append(pulita)
+                _salva_giornate_2627(righe_modificate)
+                st.success(f"Salvate {len(righe_modificate)} righe.")
+                st.rerun()
+
+            st.markdown("---")
+            st.subheader("🗑️ Cancella una giornata")
+            giornate_presenti = sorted(int(g) for g in df_giornate["Giornata"].unique())
+            dc1, dc2 = st.columns([2, 2])
+            with dc1:
+                giornata_da_cancellare = st.selectbox("Giornata da cancellare", giornate_presenti, key="stat_del_giornata")
+            with dc2:
+                conferma_giornata = st.checkbox("Confermo di voler cancellare questa giornata", key="stat_conf_del_giornata")
+            if st.button(
+                "🗑️ Cancella giornata",
+                disabled=not conferma_giornata,
+                use_container_width=True,
+                key="stat_btn_del_giornata",
+            ):
+                righe_restanti = [
+                    r for r in st.session_state.get("stats_giornate_2627", [])
+                    if _stat_int(r.get("Giornata")) != int(giornata_da_cancellare)
+                ]
+                _salva_giornate_2627(righe_restanti)
+                st.success(f"Giornata {giornata_da_cancellare} cancellata.")
+                st.rerun()
+
+            st.markdown("---")
+            st.subheader("⚠️ Cancella tutta la stagione")
+            conferma_tutto = st.checkbox(
+                "Ho capito: voglio cancellare tutti i voti 2026/27", key="stat_conf_del_tutto"
+            )
+            if st.button(
+                "🗑️ Cancella tutti i voti 2026/27",
+                type="primary",
+                disabled=not conferma_tutto,
+                use_container_width=True,
+                key="stat_btn_del_tutto",
+            ):
+                _salva_giornate_2627([])
+                sps = st.session_state.get("stats_per_stagione", {})
+                if "2026-27" in sps:
+                    del sps["2026-27"]
+                rimaste = [d for d in sps.values() if isinstance(d, pd.DataFrame) and not d.empty]
+                st.session_state.stats_storiche = pd.concat(rimaste, ignore_index=True, sort=False) if rimaste else pd.DataFrame()
+                save_state()
+                st.success("Tutti i voti della stagione 2026/27 sono stati cancellati.")
+                st.rerun()
+
+        st.markdown("---")
+        st.subheader("⬇️ Esporta")
+        if df_giornate.empty and agg_stagione.empty:
+            st.caption("Non c'è ancora nulla da esportare.")
+        else:
+            buffer_stat = io.BytesIO()
+            with pd.ExcelWriter(buffer_stat, engine="openpyxl") as writer:
+                df_giornate.to_excel(writer, index=False, sheet_name="Voti 2026-27")
+                if not agg_stagione.empty:
+                    agg_stagione.to_excel(writer, index=False, sheet_name="Classifica")
+            st.download_button(
+                "⬇️ Scarica Excel stagione 2026/27",
+                buffer_stat.getvalue(),
+                f"statistiche_2026_27_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="stat_dl_excel",
+            )
+
+# ============================================================
 # 6. STATISTICHE STORICHE
 # ============================================================
 if menu == "📈 Statistiche Storiche":
     st.header("📈 Statistiche Storiche — Ultimi 3 Anni")
     st.markdown("Carica i file CSV/Excel con le statistiche storiche **separati per stagione**. Ogni file viene taggato automaticamente con l'anno selezionato.")
+    st.info("💡 Per la stagione **2026/27** in corso usa la pagina **📊 Statistiche 2026/27**: lì inserisci i voti giornata per giornata e i totali vengono riportati qui in automatico.")
 
     STAGIONI = ["2023-24", "2024-25", "2025-26", "2026-27"]
 
